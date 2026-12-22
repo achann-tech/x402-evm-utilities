@@ -359,11 +359,24 @@ def create_app(
             description=app.description,
             routes=app.routes,
         )
+        schema.setdefault("info", {})["x-guidance"] = (
+            "Zero-API-key, live on-chain EVM intelligence paid per request in USDC on Base (eip155:8453). "
+            "Endpoints: GET /v1/gas ($0.002) for multi-chain gas & USD fee estimates, "
+            "GET /v1/wallet-snapshot?address=0x... ($0.003) for ETH+USDC balances & nonce across Ethereum/Base/Arbitrum, "
+            "GET /v1/token-check?address=0x...&chain=base ($0.005) for ERC-20 proxy/mint/pause/blacklist/Sourcify preflight, "
+            "and GET /v1/bounty-score?url=https://... ($0.005) for deterministic bounty ROI/risk scoring. "
+            "Send an unpaid request first to receive the HTTP 402 PAYMENT-REQUIRED challenge."
+        )
         for path, ep in ENDPOINT_CATALOG.items():
             op = schema.get("paths", {}).get(path, {}).get(ep.method.lower())
             if isinstance(op, dict):
                 op["x-payment-info"] = {
-                    "protocols": ["x402"],
+                    "price": {
+                        "mode": "fixed",
+                        "currency": "USD",
+                        "amount": f"{float(ep.price_usd):.6f}",
+                    },
+                    "protocols": [{"x402": {}}],
                     "x402Version": 2,
                     "scheme": "exact",
                     "network": cfg.network,
