@@ -22,7 +22,7 @@ Payments settle directly in canonical **USDC on Base mainnet** (`eip155:8453`) t
 - **Asset:** `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913` (USDC, 6 decimals, EIP-712 domain `"USD Coin"` v`"2"`)
 - **Pay To:** `0x460eFd101639f1D69E7B82432F3Aa2D177632f2c`
 - **Scheme:** `exact`
-- **Default Facilitator:** `https://x402.org/facilitator` (override via `X402_FACILITATOR_URL`)
+- **Default Facilitator:** `https://facilitator.payai.network` (override via `X402_FACILITATOR_URL`)
 
 ## Security Model
 
@@ -64,7 +64,7 @@ gcloud run deploy base-intel-x402 \
   --port 8080 \
   --memory 256Mi \
   --cpu 1 \
-  --set-env-vars "X402_PAY_TO=0x460eFd101639f1D69E7B82432F3Aa2D177632f2c,X402_NETWORK=eip155:8453,X402_ASSET=0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913,X402_FACILITATOR_URL=https://x402.org/facilitator,X402_REQUIRE_SETTLE=true"
+  --set-env-vars "X402_PAY_TO=0x460eFd101639f1D69E7B82432F3Aa2D177632f2c,X402_NETWORK=eip155:8453,X402_ASSET=0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913,X402_FACILITATOR_URL=https://facilitator.payai.network,X402_REQUIRE_SETTLE=true"
 ```
 
 ### 2. Fly.io
@@ -86,7 +86,7 @@ railway variables set \
   X402_PAY_TO=0x460eFd101639f1D69E7B82432F3Aa2D177632f2c \
   X402_NETWORK=eip155:8453 \
   X402_ASSET=0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913 \
-  X402_FACILITATOR_URL=https://x402.org/facilitator \
+  X402_FACILITATOR_URL=https://facilitator.payai.network \
   X402_REQUIRE_SETTLE=true
 railway up
 ```
@@ -120,7 +120,7 @@ Once deployed over HTTPS:
 | `X402_PAY_TO` | `0x460eFd101639f1D69E7B82432F3Aa2D177632f2c` | Recipient wallet address on Base |
 | `X402_NETWORK` | `eip155:8453` | CAIP-2 network identifier |
 | `X402_ASSET` | `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913` | ERC-20 token contract (canonical Base USDC) |
-| `X402_FACILITATOR_URL` | `https://x402.org/facilitator` | Facilitator base URL (`/verify`, `/settle`) |
+| `X402_FACILITATOR_URL` | `https://facilitator.payai.network` | Facilitator base URL (`/verify`, `/settle`) |
 | `X402_FACILITATOR_AUTH_TOKEN` | *(unset)* | Optional Bearer token (required for CDP facilitator) |
 | `X402_REQUIRE_SETTLE` | `true` | Fail closed with 402 if `/settle` does not succeed |
 | `X402_PUBLIC_BASE_URL` | *(auto from request)* | Override advertised origin in discovery/402 docs |

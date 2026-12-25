@@ -56,7 +56,7 @@ def extract_payment_header(headers: dict[str, str] | Any) -> tuple[str | None, s
 
 
 def build_bazaar_extension(endpoint: EndpointPricing) -> dict[str, Any]:
-    """Build x402 v2 Bazaar discovery extension with info and JSON Schema Draft 2020-12."""
+    """Build x402 v2 Bazaar discovery extension matching CDP Bazaar & JSON Schema Draft 2020-12."""
     query_props: dict[str, Any] = {}
     required_params: list[str] = []
     query_example: dict[str, Any] = {}
@@ -71,12 +71,30 @@ def build_bazaar_extension(endpoint: EndpointPricing) -> dict[str, Any]:
         if "example" in meta:
             query_example[name] = meta["example"]
 
+    body_props: dict[str, Any] = {}
+    required_body: list[str] = []
+    body_example: dict[str, Any] = {}
+
+    for name, meta in endpoint.body_params.items():
+        body_props[name] = {
+            "type": meta.get("type", "string"),
+            "description": meta.get("description", ""),
+        }
+        if meta.get("required"):
+            required_body.append(name)
+        if "example" in meta:
+            body_example[name] = meta["example"]
+
     input_info: dict[str, Any] = {
         "type": "http",
         "method": endpoint.method,
     }
     if query_example:
         input_info["queryParams"] = query_example
+    if endpoint.method.upper() == "POST" or body_props:
+        input_info["bodyType"] = "json"
+        if body_example:
+            input_info["body"] = body_example
 
     input_schema: dict[str, Any] = {
         "type": "object",
@@ -91,6 +109,12 @@ def build_bazaar_extension(endpoint: EndpointPricing) -> dict[str, Any]:
         if required_params:
             qp_schema["required"] = required_params
         input_schema["properties"]["queryParams"] = qp_schema
+    if body_props:
+        input_schema["properties"]["bodyType"] = {"type": "string", "const": "json"}
+        b_schema: dict[str, Any] = {"type": "object", "properties": body_props}
+        if required_body:
+            b_schema["required"] = required_body
+        input_schema["properties"]["body"] = b_schema
 
     return {
         "discoverable": True,
@@ -389,37 +413,39 @@ def settlement_response_dict(settle_result: SettleResult) -> dict[str, Any]:
 
 
 def build_well_known_manifest(settings: Settings, base_url: str) -> dict[str, Any]:
-    """Build /.well-known/x402.json manifest compatible with x402scan & AgentGrade."""
+    """Build /.well-known/x402.json manifest compatible with x402scan, CDP Bazaar & AgentGrade."""
     services = []
     for ep in ENDPOINT_CATALOG.values():
-        services.append(
-            {
-                "method": ep.method,
-                "path": ep.path,
-                "url": f"{base_url}{ep.path}",
-                "summary": ep.summary,
-                "description": ep.description,
-                "scheme": "exact",
-                "network": settings.network,
-                "asset": settings.asset,
-                "amount": ep.amount_atomic,
-                "maxAmountRequired": ep.amount_atomic,
-                "priceUsd": ep.price_usd,
-                "payTo": settings.pay_to,
-                "queryParams": ep.query_params,
-                "extensions": {
-                    "bazaar": build_bazaar_extension(ep),
-                },
-            }
-        )
+        svc: dict[str, Any] = {
+            "method": ep.method,
+            "path": ep.path,
+            "url": f"{base_url}{ep.path}",
+            "summary": ep.summary,
+            "description": ep.description,
+            "scheme": "exact",
+            "network": settings.network,
+            "asset": settings.asset,
+            "amount": ep.amount_atomic,
+            "maxAmountRequired": ep.amount_atomic,
+            "priceUsd": ep.price_usd,
+            "payTo": settings.pay_to,
+            "queryParams": ep.query_params,
+            "extensions": {
+                "bazaar": build_bazaar_extension(ep),
+            },
+        }
+        if ep.body_params:
+            svc["bodyParams"] = ep.body_params
+        services.append(svc)
     return {
         "x402Version": 2,
         "provider": settings.service_name,
         "name": settings.service_name,
         "version": settings.service_version,
         "description": (
-            "Zero-API-key, live on-chain EVM intelligence and bounty scoring API "
-            "for AI agents. Pay per call in USDC on Base via x402."
+            "Zero-API-key live EVM intelligence, crypto/SEC/USASpending data, RDAP, weather, "
+            "HN digest, HTML/JSON/WCAG utilities, and x402/security auditors for AI agents. "
+            "Pay per call in USDC on Base via x402."
         ),
         "network": settings.network,
         "asset": settings.asset,
@@ -436,7 +462,7 @@ def build_llms_txt(settings: Settings, base_url: str) -> str:
     lines = [
         f"# {settings.service_name}",
         "",
-        "Zero-API-key, pay-per-request on-chain EVM intelligence API for AI agents.",
+        "Zero-API-key, pay-per-request live data, on-chain EVM intelligence, and developer utility API for AI agents.",
         "Payments use the x402 HTTP 402 protocol in canonical USDC on Base mainnet.",
         "",
         f"- Base URL: {base_url}",
@@ -458,8 +484,12 @@ def build_llms_txt(settings: Settings, base_url: str) -> str:
             if ep.query_params
             else ""
         )
+        body_hint = ""
+        if ep.body_params:
+            keys = ", ".join(ep.body_params.keys())
+            body_hint = f" [JSON body: {keys}]"
         lines.append(
-            f"- `{ep.method} {ep.path}{qp_str}` — **${ep.price_usd} USDC** "
+            f"- `{ep.method} {ep.path}{qp_str}`{body_hint} — **${ep.price_usd} USDC** "
             f"({ep.amount_atomic} atomic units): {ep.summary}"
         )
         lines.append(f"  {ep.description}")

@@ -9,7 +9,7 @@ primary_region = "iad"
   X402_PAY_TO = "0x460eFd101639f1D69E7B82432F3Aa2D177632f2c"
   X402_NETWORK = "eip155:8453"
   X402_ASSET = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
-  X402_FACILITATOR_URL = "https://x402.org/facilitator"
+  X402_FACILITATOR_URL = "https://facilitator.payai.network"
   X402_REQUIRE_SETTLE = "true"
 
 [http_service]

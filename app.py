@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Callable
 from typing import Any
@@ -12,6 +13,27 @@ from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse, PlainTextResponse
 
 from .config import ENDPOINT_CATALOG, EndpointPricing, Settings
+from .intel_services import (
+    accessibility_audit_request,
+    audit_security_headers,
+    clean_html_request,
+    diff_json_values,
+    get_crypto_quotes,
+    get_domain_rdap,
+    get_federal_spending,
+    get_hn_digest,
+    get_sec_company_brief,
+    get_weather,
+    inspect_x402_url,
+    normalize_domain,
+    normalize_ticker_or_cik,
+    parse_crypto_symbols,
+    validate_diff_json_body,
+    validate_fiscal_year,
+    validate_hn_limit,
+    validate_html_or_url_body,
+    validate_weather_params,
+)
 from .rpc import RpcError, is_valid_address
 from .services import (
     check_token,
@@ -32,6 +54,8 @@ from .x402 import (
     settlement_response_dict,
     validate_payment_payload_structure,
 )
+
+MAX_REQUEST_BODY_BYTES = 1024 * 1024
 
 
 def _resolve_base_url(request: Request, settings: Settings) -> str:
@@ -64,6 +88,18 @@ def _payment_required_json_response(
     return JSONResponse(status_code=402, content=challenge, headers=headers)
 
 
+async def _read_json_body(request: Request) -> Any:
+    raw = await request.body()
+    if len(raw) > MAX_REQUEST_BODY_BYTES:
+        raise ValueError(f"Request body exceeds {MAX_REQUEST_BODY_BYTES} byte limit")
+    if not raw or not raw.strip():
+        raise ValueError("JSON request body is required")
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError(f"Invalid JSON request body: {exc}") from exc
+
+
 def create_app(
     settings: Settings | None = None,
     facilitator_client: FacilitatorClient | None = None,
@@ -75,7 +111,7 @@ def create_app(
         title=cfg.service_name,
         version=cfg.service_version,
         description=(
-            "Zero-API-key, pay-per-request on-chain EVM intelligence and bounty scoring API "
+            "Zero-API-key, pay-per-request live data, on-chain EVM intelligence, and developer utility API "
             "gated by the x402 HTTP 402 protocol (USDC on Base mainnet)."
         ),
     )
@@ -84,7 +120,7 @@ def create_app(
         CORSMiddleware,
         allow_origins=["*"],
         allow_credentials=False,
-        allow_methods=["GET", "OPTIONS"],
+        allow_methods=["GET", "POST", "OPTIONS"],
         allow_headers=[
             "Content-Type",
             "PAYMENT-SIGNATURE",
@@ -255,6 +291,7 @@ def create_app(
                     "amountAtomicUsdc": ep.amount_atomic,
                     "summary": ep.summary,
                     "queryParams": ep.query_params,
+                    **({"bodyParams": ep.body_params} if ep.body_params else {}),
                 }
                 for ep in ENDPOINT_CATALOG.values()
             ],
@@ -348,6 +385,202 @@ def create_app(
             handler=lambda: score_bounty_url(url or "", cfg),
         )
 
+    @app.get("/v1/crypto-quote", tags=["paid"])
+    def v1_crypto_quote(
+        request: Request,
+        symbols: str | None = Query(default="BTC,ETH,SOL", description="Comma-separated ticker symbols (max 10)"),
+    ) -> JSONResponse:
+        endpoint = ENDPOINT_CATALOG["/v1/crypto-quote"]
+
+        def _validate() -> None:
+            parse_crypto_symbols(symbols)
+
+        return _gate_and_run(
+            request=request,
+            endpoint=endpoint,
+            validator=_validate,
+            handler=lambda: get_crypto_quotes(symbols, cfg),
+        )
+
+    @app.get("/v1/domain-rdap", tags=["paid"])
+    def v1_domain_rdap(
+        request: Request,
+        domain: str | None = Query(default=None, description="Domain name (e.g. example.com)"),
+    ) -> JSONResponse:
+        endpoint = ENDPOINT_CATALOG["/v1/domain-rdap"]
+
+        def _validate() -> None:
+            normalize_domain(domain)
+
+        return _gate_and_run(
+            request=request,
+            endpoint=endpoint,
+            validator=_validate,
+            handler=lambda: get_domain_rdap(domain, cfg),
+        )
+
+    @app.get("/v1/hn-digest", tags=["paid"])
+    def v1_hn_digest(
+        request: Request,
+        limit: int = Query(default=15, description="Number of top stories (1-30)"),
+    ) -> JSONResponse:
+        endpoint = ENDPOINT_CATALOG["/v1/hn-digest"]
+
+        def _validate() -> None:
+            validate_hn_limit(limit)
+
+        return _gate_and_run(
+            request=request,
+            endpoint=endpoint,
+            validator=_validate,
+            handler=lambda: get_hn_digest(limit, cfg),
+        )
+
+    @app.post("/v1/clean-html", tags=["paid"])
+    async def v1_clean_html(request: Request) -> JSONResponse:
+        endpoint = ENDPOINT_CATALOG["/v1/clean-html"]
+        raw_header, _ = extract_payment_header(request.headers)
+        if not raw_header:
+            return _gate_and_run(request, endpoint, None, lambda: {})
+        try:
+            body = await _read_json_body(request)
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"error": "invalid_request", "detail": str(exc)})
+        return _gate_and_run(
+            request=request,
+            endpoint=endpoint,
+            validator=lambda: validate_html_or_url_body(body),
+            handler=lambda: clean_html_request(body, cfg),
+        )
+
+    @app.post("/v1/diff-json", tags=["paid"])
+    async def v1_diff_json(request: Request) -> JSONResponse:
+        endpoint = ENDPOINT_CATALOG["/v1/diff-json"]
+        raw_header, _ = extract_payment_header(request.headers)
+        if not raw_header:
+            return _gate_and_run(request, endpoint, None, lambda: {})
+        try:
+            body = await _read_json_body(request)
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"error": "invalid_request", "detail": str(exc)})
+        return _gate_and_run(
+            request=request,
+            endpoint=endpoint,
+            validator=lambda: validate_diff_json_body(body),
+            handler=lambda: diff_json_values(body["before"], body["after"]),
+        )
+
+    @app.post("/v1/accessibility-audit", tags=["paid"])
+    async def v1_accessibility_audit(request: Request) -> JSONResponse:
+        endpoint = ENDPOINT_CATALOG["/v1/accessibility-audit"]
+        raw_header, _ = extract_payment_header(request.headers)
+        if not raw_header:
+            return _gate_and_run(request, endpoint, None, lambda: {})
+        try:
+            body = await _read_json_body(request)
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"error": "invalid_request", "detail": str(exc)})
+        return _gate_and_run(
+            request=request,
+            endpoint=endpoint,
+            validator=lambda: validate_html_or_url_body(body),
+            handler=lambda: accessibility_audit_request(body, cfg),
+        )
+
+    @app.get("/v1/federal-spending", tags=["paid"])
+    def v1_federal_spending(
+        request: Request,
+        agency: str | None = Query(default="DOD", description="Agency abbreviation or toptier code (e.g. DOD, HHS, NASA)"),
+        fiscal_year: int = Query(default=2026, description="Federal fiscal year (2017-2030)"),
+    ) -> JSONResponse:
+        endpoint = ENDPOINT_CATALOG["/v1/federal-spending"]
+
+        def _validate() -> None:
+            validate_fiscal_year(fiscal_year)
+            if agency is not None and not agency.strip():
+                raise ValueError("Query param 'agency' cannot be empty")
+
+        return _gate_and_run(
+            request=request,
+            endpoint=endpoint,
+            validator=_validate,
+            handler=lambda: get_federal_spending(agency, fiscal_year, cfg),
+        )
+
+    @app.get("/v1/sec-company-brief", tags=["paid"])
+    def v1_sec_company_brief(
+        request: Request,
+        ticker: str | None = Query(default=None, description="Stock ticker symbol (e.g. AAPL) or numeric CIK"),
+    ) -> JSONResponse:
+        endpoint = ENDPOINT_CATALOG["/v1/sec-company-brief"]
+
+        def _validate() -> None:
+            normalize_ticker_or_cik(ticker)
+
+        return _gate_and_run(
+            request=request,
+            endpoint=endpoint,
+            validator=_validate,
+            handler=lambda: get_sec_company_brief(ticker, cfg),
+        )
+
+    @app.get("/v1/weather", tags=["paid"])
+    def v1_weather(
+        request: Request,
+        city: str | None = Query(default=None, description="City name (e.g. London)"),
+        lat: float | None = Query(default=None, description="Latitude (-90 to 90)"),
+        lon: float | None = Query(default=None, description="Longitude (-180 to 180)"),
+    ) -> JSONResponse:
+        endpoint = ENDPOINT_CATALOG["/v1/weather"]
+
+        def _validate() -> None:
+            validate_weather_params(city, lat, lon)
+
+        return _gate_and_run(
+            request=request,
+            endpoint=endpoint,
+            validator=_validate,
+            handler=lambda: get_weather(city, lat, lon, cfg),
+        )
+
+    @app.get("/v1/x402-inspect", tags=["paid"])
+    def v1_x402_inspect(
+        request: Request,
+        url: str | None = Query(default=None, description="Public http/https URL of an x402 endpoint"),
+    ) -> JSONResponse:
+        endpoint = ENDPOINT_CATALOG["/v1/x402-inspect"]
+
+        def _validate() -> None:
+            if not url:
+                raise ValueError("Query param 'url' is required")
+            validate_public_http_url(url)
+
+        return _gate_and_run(
+            request=request,
+            endpoint=endpoint,
+            validator=_validate,
+            handler=lambda: inspect_x402_url(url, cfg),
+        )
+
+    @app.get("/v1/security-headers", tags=["paid"])
+    def v1_security_headers(
+        request: Request,
+        url: str | None = Query(default=None, description="Public http/https URL to audit"),
+    ) -> JSONResponse:
+        endpoint = ENDPOINT_CATALOG["/v1/security-headers"]
+
+        def _validate() -> None:
+            if not url:
+                raise ValueError("Query param 'url' is required")
+            validate_public_http_url(url)
+
+        return _gate_and_run(
+            request=request,
+            endpoint=endpoint,
+            validator=_validate,
+            handler=lambda: audit_security_headers(url, cfg),
+        )
+
     # ---- OpenAPI enriched with x-payment-info & Bazaar metadata ----
 
     def custom_openapi() -> dict[str, Any]:
@@ -360,11 +593,11 @@ def create_app(
             routes=app.routes,
         )
         schema.setdefault("info", {})["x-guidance"] = (
-            "Zero-API-key, live on-chain EVM intelligence paid per request in USDC on Base (eip155:8453). "
-            "Endpoints: GET /v1/gas ($0.002) for multi-chain gas & USD fee estimates, "
-            "GET /v1/wallet-snapshot?address=0x... ($0.003) for ETH+USDC balances & nonce across Ethereum/Base/Arbitrum, "
-            "GET /v1/token-check?address=0x...&chain=base ($0.005) for ERC-20 proxy/mint/pause/blacklist/Sourcify preflight, "
-            "and GET /v1/bounty-score?url=https://... ($0.005) for deterministic bounty ROI/risk scoring. "
+            "Zero-API-key, live data & utility API paid per request in USDC on Base (eip155:8453) via x402 v2. "
+            "15 endpoints covering EVM gas/token/wallet checks, bounty scoring, Coinbase spot quotes, RDAP, "
+            "Hacker News digest, HTML->Markdown cleaner, JSON Pointer diff, WCAG 2.2 accessibility audit, "
+            "USASpending.gov agency spending, SEC EDGAR company briefs, Open-Meteo weather, "
+            "x402 handshake validator, and TLS/security headers audit ($0.001-$0.005 USDC per call). "
             "Send an unpaid request first to receive the HTTP 402 PAYMENT-REQUIRED challenge."
         )
         for path, ep in ENDPOINT_CATALOG.items():
@@ -387,6 +620,23 @@ def create_app(
                     "pricingMode": "fixed",
                 }
                 op["x-bazaar"] = build_bazaar_extension(ep)
+                if ep.body_params:
+                    props = {
+                        k: {
+                            "type": v.get("type", "string"),
+                            "description": v.get("description", ""),
+                            **({"example": v["example"]} if "example" in v else {}),
+                        }
+                        for k, v in ep.body_params.items()
+                    }
+                    req_keys = [k for k, v in ep.body_params.items() if v.get("required")]
+                    body_schema: dict[str, Any] = {"type": "object", "properties": props}
+                    if req_keys:
+                        body_schema["required"] = req_keys
+                    op["requestBody"] = {
+                        "required": bool(req_keys),
+                        "content": {"application/json": {"schema": body_schema}},
+                    }
                 responses = op.setdefault("responses", {})
                 responses["402"] = {
                     "description": f"Payment Required (${ep.price_usd} USDC on Base via x402)"

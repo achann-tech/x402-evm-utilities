@@ -35,6 +35,28 @@ from x402_service.config import (
     ENDPOINT_CATALOG,
     Settings,
 )
+from x402_service.intel_services import (
+    audit_html_accessibility,
+    audit_security_headers,
+    clean_html_request,
+    clean_html_string,
+    diff_json_values,
+    evaluate_security_headers,
+    evaluate_x402_response,
+    get_crypto_quotes,
+    get_domain_rdap,
+    get_federal_spending,
+    get_hn_digest,
+    get_sec_company_brief,
+    get_weather,
+    inspect_x402_url,
+    normalize_domain,
+    normalize_ticker_or_cik,
+    parse_crypto_symbols,
+    parse_rdap_response,
+    parse_sec_submissions,
+    validate_html_or_url_body,
+)
 from x402_service.rpc import (
     RpcError,
     decode_abi_address,
@@ -60,13 +82,15 @@ from x402_service.x402 import (
 )
 
 
-def asgi_get(
+def asgi_request(
     app: Any,
+    method: str,
     path: str,
     query_string: str = "",
     headers: dict[str, str] | None = None,
+    body: bytes = b"",
 ) -> tuple[int, dict[str, str], bytes]:
-    """Minimal ASGI 3.0 HTTP GET client for FastAPI testing without httpx."""
+    """Minimal ASGI 3.0 HTTP client for FastAPI testing without httpx."""
     raw_headers = [(b"host", b"api.example.com")]
     for k, v in (headers or {}).items():
         raw_headers.append((k.lower().encode("latin-1"), v.encode("latin-1")))
@@ -75,7 +99,7 @@ def asgi_get(
         "type": "http",
         "asgi": {"version": "3.0"},
         "http_version": "1.1",
-        "method": "GET",
+        "method": method.upper(),
         "scheme": "https",
         "path": path,
         "raw_path": path.encode("ascii"),
@@ -94,7 +118,7 @@ def asgi_get(
         nonlocal sent_request
         if not sent_request:
             sent_request = True
-            return {"type": "http.request", "body": b"", "more_body": False}
+            return {"type": "http.request", "body": body, "more_body": False}
         return {"type": "http.disconnect"}
 
     async def send(message: dict[str, Any]) -> None:
@@ -108,6 +132,29 @@ def asgi_get(
 
     anyio.run(app, scope, receive, send)
     return status_code, resp_headers, b"".join(body_chunks)
+
+
+def asgi_get(
+    app: Any,
+    path: str,
+    query_string: str = "",
+    headers: dict[str, str] | None = None,
+) -> tuple[int, dict[str, str], bytes]:
+    return asgi_request(app, "GET", path, query_string=query_string, headers=headers)
+
+
+def asgi_post(
+    app: Any,
+    path: str,
+    json_body: Any = None,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, dict[str, str], bytes]:
+    hdrs = dict(headers or {})
+    body_bytes = b""
+    if json_body is not None:
+        body_bytes = json.dumps(json_body).encode("utf-8")
+        hdrs.setdefault("Content-Type", "application/json")
+    return asgi_request(app, "POST", path, headers=hdrs, body=body_bytes)
 
 
 def make_valid_payment_header(
@@ -202,7 +249,7 @@ class TestDiscoveryEndpoints(unittest.TestCase):
         self.assertEqual(body["network"], BASE_NETWORK_CAIP2)
         self.assertEqual(body["asset"], BASE_USDC_ADDRESS)
         self.assertEqual(body["payTo"], DEFAULT_PAY_TO)
-        self.assertEqual(body["paidEndpoints"], 4)
+        self.assertEqual(body["paidEndpoints"], 15)
 
     def test_index_catalog(self) -> None:
         status, _, raw = asgi_get(self.app, "/")
@@ -212,7 +259,23 @@ class TestDiscoveryEndpoints(unittest.TestCase):
         paths = {ep["path"] for ep in body["endpoints"]}
         self.assertEqual(
             paths,
-            {"/v1/gas", "/v1/token-check", "/v1/wallet-snapshot", "/v1/bounty-score"},
+            {
+                "/v1/gas",
+                "/v1/token-check",
+                "/v1/wallet-snapshot",
+                "/v1/bounty-score",
+                "/v1/crypto-quote",
+                "/v1/domain-rdap",
+                "/v1/hn-digest",
+                "/v1/clean-html",
+                "/v1/diff-json",
+                "/v1/accessibility-audit",
+                "/v1/federal-spending",
+                "/v1/sec-company-brief",
+                "/v1/weather",
+                "/v1/x402-inspect",
+                "/v1/security-headers",
+            },
         )
 
     def test_well_known_x402_json_and_alias(self) -> None:
@@ -224,12 +287,15 @@ class TestDiscoveryEndpoints(unittest.TestCase):
             self.assertEqual(doc["network"], BASE_NETWORK_CAIP2)
             self.assertEqual(doc["asset"], BASE_USDC_ADDRESS)
             self.assertEqual(doc["payTo"], DEFAULT_PAY_TO)
-            self.assertEqual(len(doc["services"]), 4)
+            self.assertEqual(len(doc["services"]), 15)
             for svc in doc["services"]:
                 self.assertEqual(svc["scheme"], "exact")
                 self.assertEqual(svc["network"], BASE_NETWORK_CAIP2)
                 self.assertEqual(svc["payTo"], DEFAULT_PAY_TO)
-                self.assertTrue(svc["extensions"]["bazaar"]["discoverable"])
+                bazaar = svc["extensions"]["bazaar"]
+                self.assertTrue(bazaar["discoverable"])
+                self.assertIn("input", bazaar["info"])
+                self.assertIn("example", bazaar["info"]["output"])
 
     def test_llms_txt(self) -> None:
         status, headers, raw = asgi_get(self.app, "/llms.txt")
@@ -238,21 +304,23 @@ class TestDiscoveryEndpoints(unittest.TestCase):
         text = raw.decode("utf-8")
         self.assertIn(DEFAULT_PAY_TO, text)
         self.assertIn(BASE_USDC_ADDRESS, text)
-        self.assertIn("/v1/gas", text)
-        self.assertIn("/v1/bounty-score", text)
+        for path in ENDPOINT_CATALOG:
+            self.assertIn(path, text)
 
     def test_openapi_enriched(self) -> None:
         status, _, raw = asgi_get(self.app, "/openapi.json")
         self.assertEqual(status, 200)
         schema = json.loads(raw)
         for path, ep in ENDPOINT_CATALOG.items():
-            op = schema["paths"][path]["get"]
+            op = schema["paths"][path][ep.method.lower()]
             self.assertIn("402", op["responses"])
             pay_info = op["x-payment-info"]
             self.assertEqual(pay_info["network"], BASE_NETWORK_CAIP2)
             self.assertEqual(pay_info["payTo"], DEFAULT_PAY_TO)
             self.assertEqual(pay_info["amount"], ep.amount_atomic)
             self.assertIn("x-bazaar", op)
+            if ep.method == "POST":
+                self.assertIn("requestBody", op)
 
 
 class TestX402ProtocolAndFailClosed(unittest.TestCase):
@@ -263,8 +331,8 @@ class TestX402ProtocolAndFailClosed(unittest.TestCase):
         stub = StubFacilitator(self.settings)
         app = create_app(self.settings, stub)
         for path, ep in ENDPOINT_CATALOG.items():
-            status, headers, raw = asgi_get(app, path)
-            self.assertEqual(status, 402, f"Expected 402 for {path}")
+            status, headers, raw = asgi_request(app, ep.method, path)
+            self.assertEqual(status, 402, f"Expected 402 for {ep.method} {path}")
             self.assertIn("payment-required", headers)
             decoded_header = b64decode_json(headers["payment-required"])
             body = json.loads(raw)
@@ -280,7 +348,13 @@ class TestX402ProtocolAndFailClosed(unittest.TestCase):
             self.assertEqual(accept["amount"], ep.amount_atomic)
             self.assertEqual(accept["maxAmountRequired"], ep.amount_atomic)
             self.assertEqual(accept["extra"], {"name": "USD Coin", "version": "2"})
-            self.assertTrue(body["extensions"]["bazaar"]["discoverable"])
+            bazaar = body["extensions"]["bazaar"]
+            self.assertTrue(bazaar["discoverable"])
+            self.assertEqual(bazaar["info"]["input"]["type"], "http")
+            self.assertEqual(bazaar["info"]["input"]["method"], ep.method)
+            if ep.method == "POST":
+                self.assertEqual(bazaar["info"]["input"]["bodyType"], "json")
+            self.assertIn("example", bazaar["info"]["output"])
         self.assertEqual(stub.verify_calls, [])
         self.assertEqual(stub.settle_calls, [])
 
@@ -577,6 +651,311 @@ class TestLivePublicRpcSmoke(unittest.TestCase):
         wallet = get_wallet_snapshot(DEFAULT_PAY_TO, settings)
         self.assertIn("base", wallet["chains"])
         self.assertGreaterEqual(wallet["totals"]["usdc"], 0)
+
+
+class TestNewIntelEndpointsOffline(unittest.TestCase):
+    def setUp(self) -> None:
+        self.settings = Settings(facilitator_url="https://facilitator.test")
+
+    def test_crypto_quote_mocked_and_validation(self) -> None:
+        self.assertEqual(parse_crypto_symbols("btc, eth, BTC, sol"), ["BTC", "ETH", "SOL"])
+        with self.assertRaises(ValueError):
+            parse_crypto_symbols(",".join(f"S{i}" for i in range(11)))
+        with self.assertRaises(ValueError):
+            parse_crypto_symbols("BAD$SYM")
+
+        def fake_fetch_json(url, **kwargs):
+            if "BTC-USD" in url:
+                return {"data": {"amount": "50000.5", "currency": "USD"}}
+            if "ETH-USD" in url:
+                return {"data": {"amount": "3200.25", "currency": "USD"}}
+            raise RpcError("not found")
+
+        with patch("x402_service.intel_services._fetch_json", side_effect=fake_fetch_json):
+            out = get_crypto_quotes("BTC,ETH,NOPE", self.settings)
+
+        self.assertEqual(out["source"], "coinbase_public_spot")
+        self.assertEqual(out["count"], 2)
+        self.assertEqual(out["quotes"][0]["priceUsd"], 50000.5)
+        self.assertIn("NOPE", out["errors"])
+
+    def test_domain_rdap_parse_and_validation(self) -> None:
+        self.assertEqual(normalize_domain("Example.COM."), "example.com")
+        for bad in ("", "localhost", "127.0.0.1", "https://example.com", "invalid"):
+            with self.assertRaises(ValueError):
+                normalize_domain(bad)
+
+        sample = {
+            "ldhName": "EXAMPLE.COM",
+            "handle": "2336799_DOMAIN_COM-VRSN",
+            "status": ["client transfer prohibited"],
+            "events": [
+                {"eventAction": "registration", "eventDate": "1995-08-14T04:00:00Z"},
+                {"eventAction": "expiration", "eventDate": "2027-08-13T04:00:00Z"},
+            ],
+            "nameservers": [{"ldhName": "B.IANA-SERVERS.NET"}, {"ldhName": "A.IANA-SERVERS.NET"}],
+            "entities": [
+                {
+                    "roles": ["registrar"],
+                    "publicIds": [{"type": "IANA Registrar ID", "identifier": "376"}],
+                    "vcardArray": ["vcard", [["fn", {}, "text", "RESERVED-Internet Assigned Numbers Authority"]]],
+                }
+            ],
+            "secureDNS": {"delegationSigned": True},
+            "rdapConformance": ["rdap_level_0"],
+        }
+        parsed = parse_rdap_response("example.com", sample)
+        self.assertEqual(parsed["domain"], "example.com")
+        self.assertEqual(parsed["registrar"]["ianaId"], "376")
+        self.assertEqual(parsed["nameservers"], ["a.iana-servers.net", "b.iana-servers.net"])
+        self.assertTrue(parsed["dnssecSigned"])
+
+        with patch(
+            "x402_service.intel_services._safe_fetch_url",
+            return_value=(json.dumps(sample), "application/rdap+json", 200),
+        ):
+            live_mock = get_domain_rdap("example.com", self.settings)
+        self.assertEqual(live_mock["dates"]["registration"], "1995-08-14T04:00:00Z")
+
+    def test_hn_digest_mocked(self) -> None:
+        def fake_fetch_json(url, **kwargs):
+            if url.endswith("topstories.json"):
+                return [101, 102]
+            if "101.json" in url:
+                return {"id": 101, "title": "First", "url": "https://a.example", "score": 99, "by": "alice", "descendants": 12, "time": 1700000000}
+            if "102.json" in url:
+                return {"id": 102, "title": "Ask HN", "score": 50, "by": "bob", "descendants": 5, "time": 1700000010}
+            raise AssertionError(url)
+
+        with patch("x402_service.intel_services._fetch_json", side_effect=fake_fetch_json):
+            out = get_hn_digest(2, self.settings)
+
+        self.assertEqual(out["count"], 2)
+        self.assertEqual(out["stories"][0]["title"], "First")
+        self.assertEqual(out["stories"][1]["url"], "https://news.ycombinator.com/item?id=102")
+        with self.assertRaises(ValueError):
+            get_hn_digest(50, self.settings)
+
+    def test_clean_html_and_ssrf(self) -> None:
+        html = (
+            "<html><head><title>Test Page</title>"
+            '<meta name="description" content="Short desc">'
+            "<style>.x{color:red}</style></head>"
+            "<body><!-- secret comment --><nav>Home | About</nav>"
+            "<script>alert(1)</script><main><h1>Heading</h1>"
+            '<p>Read <a href="https://example.com/docs">docs</a> and <strong>enjoy</strong>.</p>'
+            '<ul><li>One</li><li>Two</li></ul><a href="javascript:evil()">skip</a></main>'
+            "<footer>Copyright</footer></body></html>"
+        )
+        out = clean_html_string(html)
+        self.assertEqual(out["title"], "Test Page")
+        self.assertEqual(out["description"], "Short desc")
+        self.assertIn("# Heading", out["markdown"])
+        self.assertIn("[docs](https://example.com/docs)", out["markdown"])
+        self.assertIn("- One", out["markdown"])
+        self.assertNotIn("alert(1)", out["markdown"])
+        self.assertNotIn("Copyright", out["markdown"])
+        self.assertNotIn("Home | About", out["markdown"])
+        self.assertNotIn("secret comment", out["markdown"])
+        self.assertNotIn("javascript:", out["markdown"])
+
+        for bad_url in ("http://127.0.0.1/secret", "http://169.254.169.254/latest/meta-data/", "file:///etc/passwd"):
+            with self.assertRaises(ValueError):
+                validate_html_or_url_body({"url": bad_url})
+
+        stub = StubFacilitator(self.settings)
+        app = create_app(self.settings, stub)
+        status, _, raw = asgi_post(
+            app,
+            "/v1/clean-html",
+            json_body={"html": html},
+            headers={"PAYMENT-SIGNATURE": make_valid_payment_header(amount="2000")},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw)["title"], "Test Page")
+        self.assertEqual(len(stub.settle_calls), 1)
+
+        # Bad SSRF URL in paid POST returns 400 with ZERO verify/settle
+        stub2 = StubFacilitator(self.settings)
+        app2 = create_app(self.settings, stub2)
+        status2, _, _ = asgi_post(
+            app2,
+            "/v1/clean-html",
+            json_body={"url": "http://169.254.169.254/latest/meta-data/"},
+            headers={"PAYMENT-SIGNATURE": make_valid_payment_header(amount="2000")},
+        )
+        self.assertEqual(status2, 400)
+        self.assertEqual(stub2.verify_calls, [])
+        self.assertEqual(stub2.settle_calls, [])
+
+    def test_diff_json_deterministic_and_endpoint(self) -> None:
+        before = {"a": 1, "b": {"x": True, "k/1": "old"}, "arr": [1, 2, 3], "rm": "bye"}
+        after = {"a": 1, "b": {"x": 1, "k/1": "new"}, "arr": [1, 9], "add": 42}
+        diff = diff_json_values(before, after)
+        self.assertEqual(diff["added"], [{"path": "/add", "value": 42}])
+        self.assertEqual(len(diff["removed"]), 2)  # /arr/2 and /rm
+        changed_paths = {c["path"] for c in diff["changed"]}
+        self.assertEqual(changed_paths, {"/arr/1", "/b/k~11", "/b/x"})  # bool True != int 1, escaped /
+        self.assertFalse(diff["summary"]["identical"])
+
+        stub = StubFacilitator(self.settings)
+        app = create_app(self.settings, stub)
+        status, _, raw = asgi_post(
+            app,
+            "/v1/diff-json",
+            json_body={"before": {"a": 1}, "after": {"a": 2}},
+            headers={"PAYMENT-SIGNATURE": make_valid_payment_header(amount="1000")},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw)["summary"]["changed"], 1)
+
+    def test_accessibility_audit(self) -> None:
+        bad_html = (
+            "<html><head></head><body>"
+            "<h1>Title</h1><h3>Skipped</h3>"
+            '<img src="cat.png">'
+            '<input type="text" name="email">'
+            '<a href="/x"></a>'
+            "<button></button>"
+            '<div id="dup">1</div><div id="dup">2</div>'
+            "</body></html>"
+        )
+        res = audit_html_accessibility(bad_html)
+        rules = {i["rule"] for i in res["issues"]}
+        for expected in ("html-has-lang", "document-title", "img-alt", "heading-order", "label", "link-name", "button-name", "duplicate-id"):
+            self.assertIn(expected, rules)
+        self.assertLess(res["score"], 50)
+        self.assertFalse(res["passed"])
+
+        good_html = (
+            '<html lang="en"><head><title>Accessible</title></head><body>'
+            "<h1>Main</h1><h2>Sub</h2>"
+            '<img src="ok.png" alt="Logo">'
+            '<label for="e">Email</label><input id="e" type="email">'
+            '<a href="/home">Home</a><button aria-label="Close"></button>'
+            "</body></html>"
+        )
+        good = audit_html_accessibility(good_html)
+        self.assertEqual(good["score"], 100)
+        self.assertEqual(good["grade"], "A")
+        self.assertTrue(good["passed"])
+
+    def test_federal_spending_mocked(self) -> None:
+        agencies = {"results": [{"toptier_code": "097", "abbreviation": "DOD", "agency_name": "Department of Defense", "active_fy": "2026", "active_fq": "4", "budget_authority_amount": 100.0, "obligated_amount": 90.0, "outlay_amount": 80.0, "percentage_of_total_budget_authority": 0.16}]}
+
+        def fake_fetch_json(url, *args, **kwargs):
+            if "toptier_agencies" in url:
+                return agencies
+            if "/awards/" in url:
+                return {"obligations": 500.0, "transaction_count": 42, "latest_action_date": "2026-09-30"}
+            if "/budgetary_resources/" in url:
+                return {"agency_data_by_year": [{"fiscal_year": 2026, "agency_budgetary_resources": 1000.0, "agency_total_obligated": 800.0, "agency_total_outlaid": 700.0}]}
+            return {"abbreviation": "DOD", "name": "Department of Defense", "mission": "Defense", "website": "https://defense.gov", "subtier_agency_count": 10}
+
+        with (
+            patch("x402_service.intel_services._cache_get", return_value=None),
+            patch("x402_service.intel_services._cache_set"),
+            patch("x402_service.intel_services._fetch_json", side_effect=fake_fetch_json),
+        ):
+            out = get_federal_spending("DOD", 2026, self.settings)
+
+        self.assertEqual(out["toptierCode"], "097")
+        self.assertEqual(out["awards"]["transactionCount"], 42)
+        self.assertEqual(out["budgetaryResources"]["totalBudgetaryResources"], 1000.0)
+
+    def test_sec_company_brief_mocked(self) -> None:
+        self.assertEqual(normalize_ticker_or_cik("aapl"), "AAPL")
+        tickers = {"0": {"cik_str": 320193, "ticker": "AAPL", "title": "Apple Inc."}}
+        sub = {
+            "name": "Apple Inc.",
+            "tickers": ["AAPL"],
+            "entityType": "operating",
+            "sic": "3571",
+            "sicDescription": "Electronic Computers",
+            "exchanges": ["Nasdaq"],
+            "filings": {
+                "recent": {
+                    "form": ["10-K"],
+                    "filingDate": ["2026-11-01"],
+                    "reportDate": ["2026-09-28"],
+                    "accessionNumber": ["0000320193-26-000123"],
+                    "primaryDocument": ["aapl-20260928.htm"],
+                    "primaryDocDescription": ["10-K"],
+                }
+            },
+        }
+        with (
+            patch("x402_service.intel_services._cache_get", return_value=None),
+            patch("x402_service.intel_services._cache_set"),
+            patch("x402_service.intel_services._fetch_json", side_effect=[tickers, sub]),
+        ):
+            out = get_sec_company_brief("AAPL", self.settings)
+
+        self.assertEqual(out["cik"], "0000320193")
+        self.assertEqual(out["name"], "Apple Inc.")
+        self.assertEqual(out["recentFilings"][0]["form"], "10-K")
+        self.assertIn("320193/000032019326000123/aapl-20260928.htm", out["recentFilings"][0]["documentUrl"])
+
+    def test_weather_mocked(self) -> None:
+        geo = {"results": [{"name": "London", "country": "United Kingdom", "country_code": "GB", "latitude": 51.5085, "longitude": -0.1257, "timezone": "Europe/London"}]}
+        wx = {
+            "timezone": "Europe/London",
+            "current": {"time": "2026-12-25T00:00", "temperature_2m": 8.5, "apparent_temperature": 6.1, "relative_humidity_2m": 80, "precipitation": 0.0, "wind_speed_10m": 12.0, "wind_direction_10m": 200, "weather_code": 3},
+            "daily": {"time": ["2026-12-25"], "temperature_2m_min": [4.0], "temperature_2m_max": [10.0], "precipitation_sum": [0.5], "weather_code": [61]},
+        }
+        with patch("x402_service.intel_services._fetch_json", side_effect=[geo, wx]):
+            out = get_weather("London", None, None, self.settings)
+        self.assertEqual(out["location"]["name"], "London")
+        self.assertEqual(out["current"]["condition"], "Overcast")
+        self.assertEqual(out["daily"][0]["condition"], "Slight rain")
+
+        with self.assertRaises(ValueError):
+            get_weather(None, 37.77, None, self.settings)
+
+    def test_x402_inspect_and_security_headers(self) -> None:
+        challenge = {
+            "x402Version": 2,
+            "accepts": [{"scheme": "exact", "network": "eip155:8453", "asset": BASE_USDC_ADDRESS, "payTo": DEFAULT_PAY_TO, "extra": {"name": "USD Coin", "version": "2"}}],
+            "extensions": {"bazaar": {"discoverable": True, "info": {"input": {"type": "http"}, "output": {"example": {}}}}},
+        }
+        b64 = b64encode_json(challenge)
+        res = evaluate_x402_response(
+            "https://example.com/v1/test",
+            402,
+            {"payment-required": b64},
+            json.dumps(challenge).encode("utf-8"),
+            well_known={"services": [{"path": "/v1/test"}]},
+        )
+        self.assertEqual(res["score"], 100)
+        self.assertEqual(res["grade"], "A")
+        self.assertTrue(res["bazaarCompliant"])
+        self.assertTrue(res["wellKnownFound"])
+
+        sec = evaluate_security_headers(
+            "https://example.com",
+            200,
+            {
+                "strict-transport-security": "max-age=31536000",
+                "content-security-policy": "default-src 'self'",
+                "x-frame-options": "DENY",
+                "x-content-type-options": "nosniff",
+                "referrer-policy": "strict-origin-when-cross-origin",
+                "permissions-policy": "geolocation=()",
+            },
+            tls_info={"valid": True, "protocol": "TLSv1.3"},
+        )
+        self.assertEqual(sec["score"], 100)
+        self.assertEqual(sec["grade"], "A")
+
+        weak = evaluate_security_headers("http://example.com", 200, {"x-powered-by": "Express"})
+        self.assertEqual(weak["score"], 0)
+        self.assertEqual(weak["grade"], "F")
+
+        # SSRF blocks
+        with self.assertRaises(ValueError):
+            inspect_x402_url("http://127.0.0.1:8080/v1/gas", self.settings)
+        with self.assertRaises(ValueError):
+            audit_security_headers("http://169.254.169.254/latest/meta-data/", self.settings)
 
 
 if __name__ == "__main__":
