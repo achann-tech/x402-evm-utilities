@@ -569,6 +569,102 @@ ENDPOINT_CATALOG: dict[str, EndpointPricing] = {
             "recommendations": ["Add a Content-Security-Policy header."],
         },
     ),
+    "/v1/wikipedia": EndpointPricing(
+        path="/v1/wikipedia",
+        method="GET",
+        amount_atomic="1000",
+        price_usd="0.001",
+        summary="Live Wikipedia article summary & metadata",
+        description=(
+            "Fetches structured summary, description, extract, thumbnail URL, Wikidata Q-ID, "
+            "and canonical link for any English Wikipedia topic via the REST v1 API."
+        ),
+        query_params={
+            "topic": {
+                "type": "string",
+                "required": True,
+                "description": "Wikipedia article title or search topic (e.g. Ethereum, Base_(blockchain))",
+                "example": "Ethereum",
+            }
+        },
+        output_example={
+            "source": "wikipedia_rest_v1",
+            "title": "Ethereum",
+            "description": "Decentralized blockchain platform",
+            "extract": "Ethereum is a decentralized blockchain with smart contract functionality.",
+            "wikibaseItem": "Q16783523",
+            "url": "https://en.wikipedia.org/wiki/Ethereum",
+        },
+    ),
+    "/v1/sanctions-check": EndpointPricing(
+        path="/v1/sanctions-check",
+        method="GET",
+        amount_atomic="2000",
+        price_usd="0.002",
+        summary="Live OFAC SDN wallet & entity sanctions screening",
+        description=(
+            "Screens an EVM/crypto wallet address (0x..., BTC, TRX, etc.) or entity/person name "
+            "against the official U.S. Treasury OFAC SDN list (cached in memory, refreshed every 6h)."
+        ),
+        query_params={
+            "query": {
+                "type": "string",
+                "required": True,
+                "description": "Wallet address (e.g. 0x...) or entity/person name to screen",
+                "example": "0x8589427373D6D84E98730D7795D8f6f8731FDA16",
+            }
+        },
+        output_example={
+            "source": "us_treasury_ofac_sdn",
+            "query": "0x460eFd101639f1D69E7B82432F3Aa2D177632f2c",
+            "queryType": "evm_address",
+            "sanctioned": False,
+            "matchCount": 0,
+            "matches": [],
+            "datasetRows": 19636,
+        },
+    ),
+    "/v1/hyperliquid-indicators": EndpointPricing(
+        path="/v1/hyperliquid-indicators",
+        method="GET",
+        amount_atomic="3000",
+        price_usd="0.003",
+        summary="Live Hyperliquid perp candles & TA indicators (RSI/EMA/MACD/BB)",
+        description=(
+            "Fetches live OHLCV candles from Hyperliquid public Info API and computes deterministic "
+            "RSI(14), EMA(9/21/50), SMA(20), MACD(12,26,9), Bollinger Bands(20,2), ATR(14), "
+            "period return, and trend signal."
+        ),
+        query_params={
+            "coin": {
+                "type": "string",
+                "required": False,
+                "description": "Hyperliquid perp ticker symbol (e.g. BTC, ETH, SOL, HYPE; default: BTC)",
+                "example": "BTC",
+            },
+            "interval": {
+                "type": "string",
+                "required": False,
+                "description": "Candle interval: 5m, 15m, 1h (default), 4h, or 1d",
+                "example": "1h",
+            },
+        },
+        output_example={
+            "source": "hyperliquid_info_api",
+            "coin": "BTC",
+            "interval": "1h",
+            "lastClose": 50448.0,
+            "indicators": {
+                "rsi14": 54.21,
+                "ema9": 50310.5,
+                "ema21": 50120.8,
+                "macd": {"line": 112.4, "signal": 88.1, "histogram": 24.3},
+                "bollingerBands20": {"upper": 51200.0, "middle": 50200.0, "lower": 49200.0},
+                "atr14": 340.5,
+            },
+            "signal": "bullish",
+        },
+    ),
 }
 
 
@@ -577,7 +673,7 @@ class Settings:
     service_name: str = field(
         default_factory=lambda: os.getenv("X402_SERVICE_NAME", "Base Intel x402 API")
     )
-    service_version: str = "1.1.0"
+    service_version: str = "1.2.0"
     pay_to: str = field(
         default_factory=lambda: os.getenv("X402_PAY_TO", DEFAULT_PAY_TO)
     )

@@ -1633,3 +1633,385 @@ def audit_security_headers(url_raw: str | None, settings: Settings) -> dict[str,
         tls_info = _probe_tls(parsed.hostname, parsed.port or 443, timeout_s=min(5.0, settings.http_timeout_s))
     return evaluate_security_headers(final_url, status, headers, tls_info=tls_info)
 
+
+# ---------------------------------------------------------------------------
+# 12. GET /v1/wikipedia?topic=Ethereum
+# ---------------------------------------------------------------------------
+
+WIKI_USER_AGENT = "BaseIntelX402/1.2 (acharudatt@gmail.com; https://x402-evm-utils.cloud.run)"
+
+
+def normalize_wiki_topic(topic_raw: str | None) -> str:
+    if not topic_raw or not topic_raw.strip():
+        raise ValueError("Query param 'topic' is required")
+    cleaned = topic_raw.strip()
+    if len(cleaned) > 200:
+        raise ValueError("Query param 'topic' must be at most 200 characters")
+    return cleaned.replace(" ", "_")
+
+
+def get_wikipedia_summary(topic_raw: str | None, settings: Settings) -> dict[str, Any]:
+    topic = normalize_wiki_topic(topic_raw)
+    encoded = urllib.parse.quote(topic, safe="()")
+    url = f"https://en.wikipedia.org/api/rest_v1/page/summary/{encoded}"
+    data = _fetch_json(
+        url,
+        timeout_s=settings.http_timeout_s,
+        user_agent=WIKI_USER_AGENT,
+        max_bytes=512 * 1024,
+    )
+    if not isinstance(data, dict):
+        raise RpcError("Wikipedia returned unexpected payload")
+    content_urls = data.get("content_urls") or {}
+    desktop_url = (content_urls.get("desktop") or {}).get("page")
+    thumb = (data.get("thumbnail") or {}).get("source")
+    return {
+        "source": "wikipedia_rest_v1",
+        "fetchedAt": utc_now_iso(),
+        "query": topic_raw.strip() if topic_raw else topic,
+        "title": data.get("title"),
+        "type": data.get("type"),
+        "description": data.get("description"),
+        "extract": data.get("extract"),
+        "wikibaseItem": data.get("wikibase_item"),
+        "pageId": data.get("pageid"),
+        "lang": data.get("lang", "en"),
+        "thumbnail": thumb,
+        "url": desktop_url or f"https://en.wikipedia.org/wiki/{encoded}",
+    }
+
+
+# ---------------------------------------------------------------------------
+# 13. GET /v1/sanctions-check?query=<address_or_name>
+# ---------------------------------------------------------------------------
+
+OFAC_SDN_URL = "https://sanctionslistservice.ofac.treas.gov/api/publicationpreview/exports/sdn.csv"
+OFAC_CACHE_KEY = "ofac_sdn_index_v1"
+OFAC_CACHE_TTL_S = 6 * 3600.0
+EVM_ADDR_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
+CRYPTO_ADDR_IN_REMARKS_RE = re.compile(
+    r"Digital Currency Address - ([A-Z0-9]+)\s+([A-Za-z0-9]{20,100})"
+)
+
+
+def validate_sanctions_query(query_raw: str | None) -> tuple[str, str]:
+    if not query_raw or not query_raw.strip():
+        raise ValueError("Query param 'query' is required")
+    q = query_raw.strip()
+    if len(q) < 3 or len(q) > 160:
+        raise ValueError("Query param 'query' must be between 3 and 160 characters")
+    if EVM_ADDR_RE.match(q):
+        return q.lower(), "evm_address"
+    if re.match(r"^[A-Za-z0-9]{26,64}$", q) and any(c.isdigit() for c in q):
+        return q.lower(), "crypto_address"
+    return q.lower(), "entity_name"
+
+
+def _parse_ofac_csv(csv_text: str) -> dict[str, Any]:
+    import csv as _csv
+    import io as _io
+
+    rows = list(_csv.reader(_io.StringIO(csv_text)))
+    addr_index: dict[str, list[dict[str, Any]]] = {}
+    entries: list[dict[str, Any]] = []
+    for row in rows:
+        if len(row) < 4:
+            continue
+        ent_num = row[0].strip()
+        if not ent_num or ent_num == "-0-":
+            continue
+        name = row[1].strip()
+        sdn_type = row[2].strip() if row[2].strip() != "-0-" else "entity"
+        program = row[3].strip() if row[3].strip() != "-0-" else ""
+        remarks = row[11].strip() if len(row) >= 12 and row[11].strip() != "-0-" else ""
+        entry = {
+            "entNum": ent_num,
+            "name": name,
+            "nameLower": name.lower(),
+            "type": sdn_type,
+            "program": program,
+            "remarks": remarks[:400],
+        }
+        entries.append(entry)
+        if remarks and "Digital Currency Address" in remarks:
+            for asset, addr in CRYPTO_ADDR_IN_REMARKS_RE.findall(remarks):
+                key = addr.lower()
+                addr_index.setdefault(key, []).append(
+                    {
+                        "entNum": ent_num,
+                        "name": name,
+                        "type": sdn_type,
+                        "program": program,
+                        "asset": asset,
+                        "matchedAddress": addr,
+                    }
+                )
+    return {
+        "fetchedAt": utc_now_iso(),
+        "datasetRows": len(entries),
+        "indexedCryptoAddresses": len(addr_index),
+        "addrIndex": addr_index,
+        "entries": entries,
+    }
+
+
+def _load_ofac_index(settings: Settings) -> dict[str, Any]:
+    cached = _cache_get(OFAC_CACHE_KEY)
+    if cached is not None:
+        return cached
+    req = urllib.request.Request(
+        OFAC_SDN_URL,
+        headers={"User-Agent": DEFAULT_USER_AGENT, "Accept": "text/csv,*/*"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=max(15.0, settings.http_timeout_s)) as resp:
+            raw = resp.read(16 * 1024 * 1024)
+    except urllib.error.HTTPError as exc:
+        raise RpcError(f"OFAC SDN download returned HTTP {exc.code}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise RpcError(f"OFAC SDN download failed: {exc}") from exc
+    index = _parse_ofac_csv(raw.decode("utf-8", errors="replace"))
+    _cache_set(OFAC_CACHE_KEY, index, ttl_s=OFAC_CACHE_TTL_S)
+    return index
+
+
+def check_ofac_sanctions(query_raw: str | None, settings: Settings) -> dict[str, Any]:
+    q_norm, q_type = validate_sanctions_query(query_raw)
+    index = _load_ofac_index(settings)
+    matches: list[dict[str, Any]] = []
+    if q_type in ("evm_address", "crypto_address"):
+        hits = index["addrIndex"].get(q_norm, [])
+        matches = list(hits[:10])
+    else:
+        tokens = [t for t in re.split(r"[\s,]+", q_norm) if t]
+        for ent in index["entries"]:
+            nl = ent["nameLower"]
+            if q_norm in nl or (len(tokens) >= 2 and all(t in nl for t in tokens)):
+                matches.append(
+                    {
+                        "entNum": ent["entNum"],
+                        "name": ent["name"],
+                        "type": ent["type"],
+                        "program": ent["program"],
+                        "remarks": ent["remarks"],
+                    }
+                )
+                if len(matches) >= 10:
+                    break
+    return {
+        "source": "us_treasury_ofac_sdn",
+        "listUpdatedCachedAt": index["fetchedAt"],
+        "query": query_raw.strip() if query_raw else q_norm,
+        "queryType": q_type,
+        "sanctioned": len(matches) > 0,
+        "matchCount": len(matches),
+        "matches": matches,
+        "datasetRows": index["datasetRows"],
+        "indexedCryptoAddresses": index["indexedCryptoAddresses"],
+        "note": "Screening matches official U.S. Treasury OFAC SDN CSV; not legal advice.",
+    }
+
+
+# ---------------------------------------------------------------------------
+# 14. GET /v1/hyperliquid-indicators?coin=BTC&interval=1h
+# ---------------------------------------------------------------------------
+
+HYPERLIQUID_INFO_URL = "https://api.hyperliquid.xyz/info"
+HL_COIN_RE = re.compile(r"^[A-Z0-9]{1,12}$")
+HL_INTERVAL_MS: dict[str, int] = {
+    "5m": 5 * 60 * 1000,
+    "15m": 15 * 60 * 1000,
+    "1h": 60 * 60 * 1000,
+    "4h": 4 * 60 * 60 * 1000,
+    "1d": 24 * 60 * 60 * 1000,
+}
+
+
+def validate_hyperliquid_params(coin_raw: str | None, interval_raw: str | None) -> tuple[str, str]:
+    coin = (coin_raw or "BTC").strip().upper()
+    if not HL_COIN_RE.match(coin):
+        raise ValueError(f"Invalid Hyperliquid coin symbol: {coin!r}")
+    interval = (interval_raw or "1h").strip().lower()
+    if interval not in HL_INTERVAL_MS:
+        allowed = ", ".join(HL_INTERVAL_MS.keys())
+        raise ValueError(f"Query param 'interval' must be one of: {allowed}")
+    return coin, interval
+
+
+def _ema_series(values: list[float], period: int) -> list[float]:
+    if not values:
+        return []
+    k = 2.0 / (period + 1)
+    out = [values[0]]
+    for val in values[1:]:
+        out.append(val * k + out[-1] * (1.0 - k))
+    return out
+
+
+def _rsi_wilder(closes: list[float], period: int = 14) -> float | None:
+    if len(closes) < period + 1:
+        return None
+    gains = []
+    losses = []
+    for i in range(1, period + 1):
+        delta = closes[i] - closes[i - 1]
+        gains.append(max(delta, 0.0))
+        losses.append(max(-delta, 0.0))
+    avg_gain = sum(gains) / period
+    avg_loss = sum(losses) / period
+    for i in range(period + 1, len(closes)):
+        delta = closes[i] - closes[i - 1]
+        gain = max(delta, 0.0)
+        loss = max(-delta, 0.0)
+        avg_gain = (avg_gain * (period - 1) + gain) / period
+        avg_loss = (avg_loss * (period - 1) + loss) / period
+    if avg_loss == 0.0:
+        return 100.0 if avg_gain > 0.0 else 50.0
+    rs = avg_gain / avg_loss
+    return round(100.0 - (100.0 / (1.0 + rs)), 2)
+
+
+def _atr_wilder(highs: list[float], lows: list[float], closes: list[float], period: int = 14) -> float | None:
+    if len(closes) < period + 1:
+        return None
+    trs: list[float] = []
+    for i in range(1, len(closes)):
+        tr = max(
+            highs[i] - lows[i],
+            abs(highs[i] - closes[i - 1]),
+            abs(lows[i] - closes[i - 1]),
+        )
+        trs.append(tr)
+    atr = sum(trs[:period]) / period
+    for tr in trs[period:]:
+        atr = (atr * (period - 1) + tr) / period
+    return round(atr, 6)
+
+
+def compute_ta_indicators(coin: str, interval: str, candles: list[dict[str, Any]]) -> dict[str, Any]:
+    if len(candles) < 26:
+        raise RpcError(f"Insufficient candle history for {coin} ({interval}): got {len(candles)}")
+    ordered = sorted(candles, key=lambda c: int(c.get("t", 0)))
+    opens = [float(c["o"]) for c in ordered]
+    highs = [float(c["h"]) for c in ordered]
+    lows = [float(c["l"]) for c in ordered]
+    closes = [float(c["c"]) for c in ordered]
+    vols = [float(c.get("v", 0.0)) for c in ordered]
+
+    last_close = closes[-1]
+    prev_24 = closes[-25] if len(closes) >= 25 else opens[0]
+    pct_change_24 = round(((last_close - prev_24) / prev_24) * 100.0, 2) if prev_24 else 0.0
+
+    ema9 = round(_ema_series(closes, 9)[-1], 6)
+    ema21 = round(_ema_series(closes, 21)[-1], 6)
+    ema50 = round(_ema_series(closes, 50)[-1], 6) if len(closes) >= 50 else None
+    ema12_s = _ema_series(closes, 12)
+    ema26_s = _ema_series(closes, 26)
+    macd_s = [a - b for a, b in zip(ema12_s, ema26_s)]
+    macd_sig_s = _ema_series(macd_s, 9)
+    macd_line = round(macd_s[-1], 6)
+    macd_signal = round(macd_sig_s[-1], 6)
+    macd_hist = round(macd_s[-1] - macd_sig_s[-1], 6)
+
+    win20 = closes[-20:]
+    sma20 = sum(win20) / 20.0
+    variance = sum((x - sma20) ** 2 for x in win20) / 20.0
+    std20 = variance ** 0.5
+    bb_upper = round(sma20 + 2.0 * std20, 6)
+    bb_lower = round(sma20 - 2.0 * std20, 6)
+
+    rsi14 = _rsi_wilder(closes, 14)
+    atr14 = _atr_wilder(highs, lows, closes, 14)
+
+    # Simple deterministic trend signal
+    score = 0
+    if ema9 > ema21:
+        score += 1
+    else:
+        score -= 1
+    if macd_hist > 0:
+        score += 1
+    elif macd_hist < 0:
+        score -= 1
+    if rsi14 is not None:
+        if rsi14 >= 55:
+            score += 1
+        elif rsi14 <= 45:
+            score -= 1
+    if score >= 2:
+        signal = "bullish"
+    elif score <= -2:
+        signal = "bearish"
+    else:
+        signal = "neutral"
+
+    return {
+        "source": "hyperliquid_info_api",
+        "fetchedAt": utc_now_iso(),
+        "coin": coin,
+        "interval": interval,
+        "candlesAnalyzed": len(ordered),
+        "lastClose": last_close,
+        "lastOpen": opens[-1],
+        "lastHigh": highs[-1],
+        "lastLow": lows[-1],
+        "lastVolume": round(vols[-1], 4),
+        "changeOver24CandlesPct": pct_change_24,
+        "indicators": {
+            "rsi14": rsi14,
+            "ema9": ema9,
+            "ema21": ema21,
+            "ema50": ema50,
+            "sma20": round(sma20, 6),
+            "macd": {"line": macd_line, "signal": macd_signal, "histogram": macd_hist},
+            "bollingerBands20": {
+                "upper": bb_upper,
+                "middle": round(sma20, 6),
+                "lower": bb_lower,
+                "bandwidthPct": round(((bb_upper - bb_lower) / sma20) * 100.0, 2) if sma20 else 0.0,
+            },
+            "atr14": atr14,
+        },
+        "signal": signal,
+    }
+
+
+def get_hyperliquid_indicators(
+    coin_raw: str | None,
+    interval_raw: str | None,
+    settings: Settings,
+) -> dict[str, Any]:
+    coin, interval = validate_hyperliquid_params(coin_raw, interval_raw)
+    now_ms = int(time.time() * 1000)
+    span_ms = HL_INTERVAL_MS[interval] * 100
+    payload = {
+        "type": "candleSnapshot",
+        "req": {
+            "coin": coin,
+            "interval": interval,
+            "startTime": now_ms - span_ms,
+            "endTime": now_ms,
+        },
+    }
+    req = urllib.request.Request(
+        HYPERLIQUID_INFO_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "User-Agent": DEFAULT_USER_AGENT},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=settings.http_timeout_s) as resp:
+            raw = resp.read(2 * 1024 * 1024)
+    except urllib.error.HTTPError as exc:
+        raise RpcError(f"Hyperliquid API returned HTTP {exc.code}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise RpcError(f"Hyperliquid API request failed: {exc}") from exc
+    try:
+        candles = json.loads(raw.decode("utf-8", errors="replace"))
+    except ValueError as exc:
+        raise RpcError("Hyperliquid API returned invalid JSON") from exc
+    if not isinstance(candles, list):
+        raise RpcError(f"Unexpected Hyperliquid response for {coin}")
+    return compute_ta_indicators(coin, interval, candles)
+
+

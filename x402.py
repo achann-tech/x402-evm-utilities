@@ -443,10 +443,11 @@ def build_well_known_manifest(settings: Settings, base_url: str) -> dict[str, An
         "name": settings.service_name,
         "version": settings.service_version,
         "description": (
-            "Zero-API-key live EVM intelligence, crypto/SEC/USASpending data, RDAP, weather, "
-            "HN digest, HTML/JSON/WCAG utilities, and x402/security auditors for AI agents. "
-            "Pay per call in USDC on Base via x402."
+            "Zero-API-key live EVM intelligence, crypto/Hyperliquid TA, SEC/USASpending/OFAC SDN data, "
+            "Wikipedia, RDAP, weather, HN digest, HTML/JSON/WCAG utilities, and x402/security auditors "
+            "for AI agents. Pay per call in USDC on Base via x402."
         ),
+        "contact": {"email": "acharudatt@gmail.com"},
         "network": settings.network,
         "asset": settings.asset,
         "payTo": settings.pay_to,

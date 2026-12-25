@@ -16,22 +16,28 @@ from .config import ENDPOINT_CATALOG, EndpointPricing, Settings
 from .intel_services import (
     accessibility_audit_request,
     audit_security_headers,
+    check_ofac_sanctions,
     clean_html_request,
     diff_json_values,
     get_crypto_quotes,
     get_domain_rdap,
     get_federal_spending,
     get_hn_digest,
+    get_hyperliquid_indicators,
     get_sec_company_brief,
     get_weather,
+    get_wikipedia_summary,
     inspect_x402_url,
     normalize_domain,
     normalize_ticker_or_cik,
+    normalize_wiki_topic,
     parse_crypto_symbols,
     validate_diff_json_body,
     validate_fiscal_year,
     validate_hn_limit,
     validate_html_or_url_body,
+    validate_hyperliquid_params,
+    validate_sanctions_query,
     validate_weather_params,
 )
 from .rpc import RpcError, is_valid_address
@@ -581,6 +587,58 @@ def create_app(
             handler=lambda: audit_security_headers(url, cfg),
         )
 
+    @app.get("/v1/wikipedia", tags=["paid"])
+    def v1_wikipedia(
+        request: Request,
+        topic: str | None = Query(default=None, description="Wikipedia article title (e.g. Ethereum)"),
+    ) -> JSONResponse:
+        endpoint = ENDPOINT_CATALOG["/v1/wikipedia"]
+
+        def _validate() -> None:
+            normalize_wiki_topic(topic)
+
+        return _gate_and_run(
+            request=request,
+            endpoint=endpoint,
+            validator=_validate,
+            handler=lambda: get_wikipedia_summary(topic, cfg),
+        )
+
+    @app.get("/v1/sanctions-check", tags=["paid"])
+    def v1_sanctions_check(
+        request: Request,
+        query: str | None = Query(default=None, description="Wallet address (0x...) or entity/person name"),
+    ) -> JSONResponse:
+        endpoint = ENDPOINT_CATALOG["/v1/sanctions-check"]
+
+        def _validate() -> None:
+            validate_sanctions_query(query)
+
+        return _gate_and_run(
+            request=request,
+            endpoint=endpoint,
+            validator=_validate,
+            handler=lambda: check_ofac_sanctions(query, cfg),
+        )
+
+    @app.get("/v1/hyperliquid-indicators", tags=["paid"])
+    def v1_hyperliquid_indicators(
+        request: Request,
+        coin: str | None = Query(default="BTC", description="Hyperliquid perp ticker (e.g. BTC, ETH, SOL)"),
+        interval: str | None = Query(default="1h", description="Candle interval: 5m, 15m, 1h, 4h, 1d"),
+    ) -> JSONResponse:
+        endpoint = ENDPOINT_CATALOG["/v1/hyperliquid-indicators"]
+
+        def _validate() -> None:
+            validate_hyperliquid_params(coin, interval)
+
+        return _gate_and_run(
+            request=request,
+            endpoint=endpoint,
+            validator=_validate,
+            handler=lambda: get_hyperliquid_indicators(coin, interval, cfg),
+        )
+
     # ---- OpenAPI enriched with x-payment-info & Bazaar metadata ----
 
     def custom_openapi() -> dict[str, Any]:
@@ -592,10 +650,17 @@ def create_app(
             description=app.description,
             routes=app.routes,
         )
-        schema.setdefault("info", {})["x-guidance"] = (
+        info = schema.setdefault("info", {})
+        info["contact"] = {
+            "name": cfg.service_name,
+            "email": "acharudatt@gmail.com",
+            "url": "https://x402-evm-utils.cloud.run",
+        }
+        info["x-guidance"] = (
             "Zero-API-key, live data & utility API paid per request in USDC on Base (eip155:8453) via x402 v2. "
-            "15 endpoints covering EVM gas/token/wallet checks, bounty scoring, Coinbase spot quotes, RDAP, "
-            "Hacker News digest, HTML->Markdown cleaner, JSON Pointer diff, WCAG 2.2 accessibility audit, "
+            "18 endpoints covering EVM gas/token/wallet checks, bounty scoring, Coinbase spot quotes, "
+            "Hyperliquid TA indicators (RSI/EMA/MACD/BB/ATR), OFAC SDN sanctions screening, Wikipedia summaries, "
+            "RDAP, Hacker News digest, HTML->Markdown cleaner, JSON Pointer diff, WCAG 2.2 accessibility audit, "
             "USASpending.gov agency spending, SEC EDGAR company briefs, Open-Meteo weather, "
             "x402 handshake validator, and TLS/security headers audit ($0.001-$0.005 USDC per call). "
             "Send an unpaid request first to receive the HTTP 402 PAYMENT-REQUIRED challenge."

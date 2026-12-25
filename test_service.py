@@ -249,7 +249,7 @@ class TestDiscoveryEndpoints(unittest.TestCase):
         self.assertEqual(body["network"], BASE_NETWORK_CAIP2)
         self.assertEqual(body["asset"], BASE_USDC_ADDRESS)
         self.assertEqual(body["payTo"], DEFAULT_PAY_TO)
-        self.assertEqual(body["paidEndpoints"], 15)
+        self.assertEqual(body["paidEndpoints"], 18)
 
     def test_index_catalog(self) -> None:
         status, _, raw = asgi_get(self.app, "/")
@@ -275,6 +275,9 @@ class TestDiscoveryEndpoints(unittest.TestCase):
                 "/v1/weather",
                 "/v1/x402-inspect",
                 "/v1/security-headers",
+                "/v1/wikipedia",
+                "/v1/sanctions-check",
+                "/v1/hyperliquid-indicators",
             },
         )
 
@@ -287,7 +290,7 @@ class TestDiscoveryEndpoints(unittest.TestCase):
             self.assertEqual(doc["network"], BASE_NETWORK_CAIP2)
             self.assertEqual(doc["asset"], BASE_USDC_ADDRESS)
             self.assertEqual(doc["payTo"], DEFAULT_PAY_TO)
-            self.assertEqual(len(doc["services"]), 15)
+            self.assertEqual(len(doc["services"]), 18)
             for svc in doc["services"]:
                 self.assertEqual(svc["scheme"], "exact")
                 self.assertEqual(svc["network"], BASE_NETWORK_CAIP2)
@@ -956,6 +959,73 @@ class TestNewIntelEndpointsOffline(unittest.TestCase):
             inspect_x402_url("http://127.0.0.1:8080/v1/gas", self.settings)
         with self.assertRaises(ValueError):
             audit_security_headers("http://169.254.169.254/latest/meta-data/", self.settings)
+
+    def test_wikipedia_ofac_and_hyperliquid(self) -> None:
+        from x402_service.intel_services import (
+            _parse_ofac_csv,
+            check_ofac_sanctions,
+            compute_ta_indicators,
+            get_wikipedia_summary,
+        )
+
+        wiki_payload = {
+            "title": "Ethereum",
+            "type": "standard",
+            "description": "Decentralized blockchain",
+            "extract": "Ethereum is a blockchain.",
+            "wikibase_item": "Q16783523",
+            "pageid": 41754003,
+            "lang": "en",
+            "thumbnail": {"source": "https://upload.wikimedia.org/eth.png"},
+            "content_urls": {"desktop": {"page": "https://en.wikipedia.org/wiki/Ethereum"}},
+        }
+        with patch("x402_service.intel_services._fetch_json", return_value=wiki_payload):
+            w = get_wikipedia_summary("Ethereum", self.settings)
+        self.assertEqual(w["title"], "Ethereum")
+        self.assertEqual(w["wikibaseItem"], "Q16783523")
+
+        csv_sample = (
+            '36601,"TORNADO CASH","-0-","CYBER2","-0-","-0-","-0-","-0-","-0-","-0-","-0-",'
+            '"Digital Currency Address - ETH 0x8589427373D6D84E98730D7795D8f6f8731FDA16;"\n'
+        )
+        idx = _parse_ofac_csv(csv_sample)
+        self.assertEqual(idx["datasetRows"], 1)
+        self.assertEqual(idx["indexedCryptoAddresses"], 1)
+        with patch("x402_service.intel_services._load_ofac_index", return_value=idx):
+            hit = check_ofac_sanctions("0x8589427373D6D84E98730D7795D8f6f8731FDA16", self.settings)
+            miss = check_ofac_sanctions("0x460eFd101639f1D69E7B82432F3Aa2D177632f2c", self.settings)
+            name_hit = check_ofac_sanctions("tornado cash", self.settings)
+        self.assertTrue(hit["sanctioned"])
+        self.assertFalse(miss["sanctioned"])
+        self.assertTrue(name_hit["sanctioned"])
+
+        candles = [
+            {
+                "t": i * 3600000,
+                "o": str(100 + i),
+                "h": str(102 + i),
+                "l": str(99 + i),
+                "c": str(101 + i),
+                "v": "50.0",
+            }
+            for i in range(60)
+        ]
+        ta = compute_ta_indicators("BTC", "1h", candles)
+        self.assertEqual(ta["signal"], "bullish")
+        self.assertEqual(ta["indicators"]["rsi14"], 100.0)
+        self.assertIsNotNone(ta["indicators"]["ema50"])
+        self.assertIsNotNone(ta["indicators"]["atr14"])
+
+        # OpenAPI contact email check + 402 on all 3 new routes
+        app = create_app(self.settings)
+        status, _, raw = asgi_get(app, "/openapi.json")
+        self.assertEqual(status, 200)
+        schema = json.loads(raw)
+        self.assertEqual(schema["info"]["contact"]["email"], "acharudatt@gmail.com")
+        for path in ("/v1/wikipedia", "/v1/sanctions-check", "/v1/hyperliquid-indicators"):
+            st, hdrs, _ = asgi_get(app, path)
+            self.assertEqual(st, 402)
+            self.assertIn("payment-required", hdrs)
 
 
 if __name__ == "__main__":
