@@ -639,6 +639,155 @@ def create_app(
             handler=lambda: get_hyperliquid_indicators(coin, interval, cfg),
         )
 
+    # ---- Streamable HTTP MCP endpoint (/mcp) ----
+
+    def _mcp_tool_list(base_url: str) -> list[dict[str, Any]]:
+        tools: list[dict[str, Any]] = [
+            {
+                "name": "list_paid_endpoints",
+                "description": (
+                    "Free discovery tool: lists all 18 Base mainnet x402 pay-per-request endpoints, "
+                    "their USDC prices ($0.001-$0.005), parameters, and payment instructions."
+                ),
+                "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+            }
+        ]
+        for path, ep in ENDPOINT_CATALOG.items():
+            tool_name = path.removeprefix("/v1/").replace("-", "_")
+            props: dict[str, Any] = {}
+            req_fields: list[str] = []
+            for k, v in {**ep.query_params, **ep.body_params}.items():
+                props[k] = {
+                    "type": v.get("type", "string"),
+                    "description": v.get("description", ""),
+                }
+                if v.get("required"):
+                    req_fields.append(k)
+            schema: dict[str, Any] = {"type": "object", "properties": props}
+            if req_fields:
+                schema["required"] = req_fields
+            tools.append(
+                {
+                    "name": tool_name,
+                    "description": f"[{ep.method} {path} | ${ep.price_usd} USDC on Base via x402] {ep.summary}. {ep.description}",
+                    "inputSchema": schema,
+                    "annotations": {"readOnlyHint": ep.method == "GET", "openWorldHint": True},
+                }
+            )
+        return tools
+
+    @app.get("/mcp", tags=["mcp"])
+    def mcp_info(request: Request) -> dict[str, Any]:
+        base_url = _resolve_base_url(request, cfg)
+        return {
+            "name": f"{cfg.service_name} MCP",
+            "version": cfg.service_version,
+            "transport": "streamable-http",
+            "endpoint": f"{base_url}/mcp",
+            "protocolVersion": "2024-11-05",
+            "toolsCount": len(ENDPOINT_CATALOG) + 1,
+            "x402": {
+                "network": cfg.network,
+                "asset": cfg.asset,
+                "payTo": cfg.pay_to,
+                "facilitator": cfg.facilitator_url,
+            },
+        }
+
+    @app.post("/mcp", tags=["mcp"])
+    async def mcp_rpc(request: Request) -> JSONResponse:
+        base_url = _resolve_base_url(request, cfg)
+        try:
+            body = await _read_json_body(request)
+        except ValueError as exc:
+            return JSONResponse(
+                status_code=400,
+                content={"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}},
+            )
+        if not isinstance(body, dict) or body.get("jsonrpc") != "2.0":
+            return JSONResponse(
+                status_code=400,
+                content={"jsonrpc": "2.0", "id": body.get("id") if isinstance(body, dict) else None, "error": {"code": -32600, "message": "Invalid JSON-RPC 2.0 request"}},
+            )
+        req_id = body.get("id")
+        method = body.get("method")
+        params = body.get("params") or {}
+
+        if method == "initialize":
+            return JSONResponse(
+                content={
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {"tools": {"listChanged": False}},
+                        "serverInfo": {"name": f"{cfg.service_name} MCP", "version": cfg.service_version},
+                    },
+                }
+            )
+        if method == "notifications/initialized":
+            return JSONResponse(status_code=202, content={"ok": True})
+        if method == "ping":
+            return JSONResponse(content={"jsonrpc": "2.0", "id": req_id, "result": {}})
+        if method == "tools/list":
+            return JSONResponse(
+                content={"jsonrpc": "2.0", "id": req_id, "result": {"tools": _mcp_tool_list(base_url)}}
+            )
+        if method == "tools/call":
+            tool_name = params.get("name") if isinstance(params, dict) else None
+            if tool_name == "list_paid_endpoints":
+                catalog = {
+                    "service": cfg.service_name,
+                    "baseUrl": base_url,
+                    "network": cfg.network,
+                    "asset": cfg.asset,
+                    "payTo": cfg.pay_to,
+                    "endpoints": [
+                        {"method": ep.method, "path": ep.path, "priceUsd": ep.price_usd, "summary": ep.summary}
+                        for ep in ENDPOINT_CATALOG.values()
+                    ],
+                }
+                return JSONResponse(
+                    content={
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {"content": [{"type": "text", "text": json.dumps(catalog)}], "isError": False},
+                    }
+                )
+            path_match = f"/v1/{str(tool_name).replace('_', '-')}" if tool_name else ""
+            ep = ENDPOINT_CATALOG.get(path_match)
+            if ep is None:
+                return JSONResponse(
+                    content={
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32602, "message": f"Unknown tool: {tool_name}"},
+                    }
+                )
+            challenge = build_payment_required_response(
+                settings=cfg,
+                endpoint=ep,
+                resource_url=f"{base_url}{ep.path}",
+                error_message="Call the HTTP endpoint directly with an x402 PAYMENT-SIGNATURE header (Base mainnet USDC).",
+            )
+            return JSONResponse(
+                content={
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": json.dumps(challenge)}],
+                        "isError": True,
+                    },
+                }
+            )
+        return JSONResponse(
+            content={
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32601, "message": f"Method not found: {method}"},
+            }
+        )
+
     # ---- OpenAPI enriched with x-payment-info & Bazaar metadata ----
 
     def custom_openapi() -> dict[str, Any]:

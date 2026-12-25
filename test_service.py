@@ -1027,6 +1027,24 @@ class TestNewIntelEndpointsOffline(unittest.TestCase):
             self.assertEqual(st, 402)
             self.assertIn("payment-required", hdrs)
 
+    def test_mcp_streamable_http(self) -> None:
+        app = create_app(self.settings)
+        st, _, raw = asgi_get(app, "/mcp")
+        self.assertEqual(st, 200)
+        info = json.loads(raw)
+        self.assertEqual(info["transport"], "streamable-http")
+        self.assertEqual(info["toolsCount"], 19)
+
+        for req_body, check_fn in [
+            ({"jsonrpc": "2.0", "id": 1, "method": "initialize"}, lambda r: self.assertEqual(r["result"]["protocolVersion"], "2024-11-05")),
+            ({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, lambda r: self.assertEqual(len(r["result"]["tools"]), 19)),
+            ({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "list_paid_endpoints"}}, lambda r: self.assertFalse(r["result"]["isError"])),
+            ({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "gas"}}, lambda r: self.assertTrue(r["result"]["isError"])),
+        ]:
+            code, _, rbytes = asgi_post(app, "/mcp", req_body)
+            self.assertEqual(code, 200)
+            check_fn(json.loads(rbytes))
+
 
 if __name__ == "__main__":
     unittest.main()
